@@ -162,6 +162,7 @@ for CI/CD, Docker, and other automated setups.
 | `HOST` | `--host` |
 | `PORT` | `--port` |
 | `DEBUG` | -- (set to `1` to enable debug logging) |
+| `CLAWGATE_LOG` | — (path; mirrors stdout+stderr to that file in append mode) |
 
 You can also place these in a `.env` file in the working directory.
 
@@ -172,6 +173,23 @@ Example using environment variables:
 ```bash
 AUTH_MODE=apikey OPENAI_API_KEY=sk-xxx clawgate
 ```
+
+## Running in the background
+
+On macOS/Linux, you can run clawgate as a long-lived background process:
+
+    CLAWGATE_LOG=/tmp/clawgate.log nohup clawgate >/dev/null 2>&1 &
+
+clawgate explicitly ignores SIGHUP so closing the terminal does not stop it.
+`CLAWGATE_LOG` applies only when starting the proxy (not to `login`, `status`,
+`account`, `logout`, or `help` subcommands). It mirrors every Go-level write
+to `os.Stdout` and `os.Stderr` — including the banner, per-request lines, and
+DEBUG dumps — into the named file in append mode. Standard `>` redirection
+still works for users who prefer it.
+
+The log file is opened with mode 0600 (user-only) because DEBUG=1 dumps may
+contain request/response bodies. Do not point `CLAWGATE_LOG` at the same path
+you also redirect stdout/stderr to — each line would be written twice.
 
 ## Model mapping
 

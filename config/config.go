@@ -83,7 +83,7 @@ type FlagOverrides struct {
 // Load reads .env and environment variables, then layers CLI flag
 // overrides on top. Precedence: flag > env > .env > default.
 func Load(overrides FlagOverrides) *Config {
-	loadDotEnv(".env")
+	LoadDotEnv(".env")
 	// REASON is the canonical env var; REASONING_EFFORT is accepted as a
 	// discoverability alias (mirrors how some users learn the feature).
 	reasonEnv := env("REASON", "")
@@ -253,7 +253,10 @@ func env(key, def string) string {
 	return def
 }
 
-func loadDotEnv(path string) {
+// LoadDotEnv reads KEY=value lines from path into the process env,
+// skipping keys already set. Exported so main can preload it before
+// setupTeeLog reads CLAWGATE_LOG; Load() still calls it internally.
+func LoadDotEnv(path string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return

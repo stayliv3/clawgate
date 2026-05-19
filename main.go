@@ -39,6 +39,25 @@ func main() {
 		}
 	}
 
+	// Make SIGHUP disposition deterministic — must happen before any
+	// startup work that could fail and exit silently if SIGHUP arrives
+	// (config.Load, validate, OAuth check, banner print).
+	signal.Ignore(syscall.SIGHUP)
+
+	// Preload .env so CLAWGATE_LOG set there is visible to setupTeeLog.
+	// config.Load will call it again later; it's idempotent.
+	config.LoadDotEnv(".env")
+
+	// Mirror stdout/stderr to CLAWGATE_LOG if set. Must run before any
+	// fmt.Print / os.Exit so silent-exit paths (flag errors, validate
+	// errors, "Not logged in") are also captured.
+	setupTeeLog()
+
+	// Ensure the tee drains on every return path (--help / -h / normal
+	// shutdown). The fatal goroutine uses flushTeeAndExit instead; flushTee
+	// is idempotent so a double-call is safe.
+	defer flushTee()
+
 	// Parse run-mode flags. Go's stdlib `flag` natively accepts both
 	// `-flag` and `--flag`, and both `--flag=value` and `--flag value`.
 	fs := flag.NewFlagSet("clawgate", flag.ContinueOnError)
@@ -66,7 +85,7 @@ func main() {
 		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
 		printHelp()
-		os.Exit(1)
+		flushTeeAndExit(1)
 	}
 	if *flagHelp {
 		printHelp()
@@ -100,7 +119,7 @@ func main() {
 	cfg := config.Load(overrides)
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		flushTeeAndExit(1)
 	}
 
 	if warnings := cfg.CheckModels(); len(warnings) > 0 {
@@ -120,12 +139,12 @@ func main() {
 		store, err := auth.LoadStore()
 		if err != nil {
 			fmt.Println("Not logged in. Run 'clawgate login' first.")
-			os.Exit(1)
+			flushTeeAndExit(1)
 		}
 		acct, err := store.ResolveAccount(cfg.AccountName)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			flushTeeAndExit(1)
 		}
 		cfg.AccountName = acct.Name
 		mode = fmt.Sprintf("ChatGPT Codex (%s)", acct.Name)
@@ -168,7 +187,7 @@ func main() {
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
-			os.Exit(1)
+			flushTeeAndExit(1)
 		}
 	}()
 
@@ -471,6 +490,7 @@ Examples:
 
 Environment variables are honoured as a fallback (useful for CI/containers):
   AUTH_MODE, OPENAI_API_KEY, OPENAI_BASE_URL, BIG_MODEL, MID_MODEL, SMALL_MODEL,
-  FAST_MODE, REASON, HOST, PORT
-  (REASONING_EFFORT is also accepted as an alias for REASON.)`)
+  FAST_MODE, REASON, HOST, PORT, CLAWGATE_LOG
+  (REASONING_EFFORT is also accepted as an alias for REASON.)
+  CLAWGATE_LOG=path mirrors stdout+stderr to that file (append mode).`)
 }

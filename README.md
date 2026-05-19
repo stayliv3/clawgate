@@ -133,6 +133,7 @@ All settings are optional. **Precedence: flag > env > .env > default.**
 | `--host` | `HOST` | `127.0.0.1` | Bind address |
 | `--port` | `PORT` | `8082` | Server port |
 | `--account` | — | default | Account to use for this run (ChatGPT mode) |
+| — | `CLAWGATE_LOG` | — | Mirror stdout+stderr to this path (append) |
 
 Environment variables and `.env` files work as fallback (useful for CI/Docker):
 

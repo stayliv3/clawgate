@@ -3,6 +3,7 @@ clawgate.exe
 builds/
 .env
 .claude
+CLAUDE.md
 
 # SSH keys
 .ssh_key/
