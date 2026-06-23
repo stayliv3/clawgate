@@ -108,6 +108,11 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 		stoppedBlocks            = map[int]bool{} // blocks already stopped (avoid double-stop)
 	)
 
+	// pendingStop holds the OpenAI-branch stop reason once a finish_reason
+	// chunk is seen. Finalization is deferred until the stream ends so the
+	// trailing usage-only chunk can update output_tokens first.
+	var pendingStop *string
+
 	scanner := bufio.NewScanner(body)
 	// Reasoning models can emit very large argument deltas / annotations
 	// in a single SSE line. Allow up to 4 MiB per line.
@@ -544,12 +549,15 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 			}
 		}
 
-		// Finish
-		if choice.FinishReason != nil && !hasSentStop {
-			hasSentStop = true
-			stopReason := mapFinishReason(*choice.FinishReason)
-			finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, stopReason, inputTokens, outputTokens, cachedTokens, stoppedBlocks)
-			return
+		// Finish — defer finalization until the trailing usage-only chunk
+		// (choices:[] + usage) is read. OpenAI streaming with
+		// stream_options.include_usage sends completion_tokens in a
+		// separate chunk AFTER the finish_reason chunk, so finalizing here
+		// would drop output_tokens (reported as 0). Record the stop reason
+		// and keep scanning; the loop-end fallback does the finalize.
+		if choice.FinishReason != nil && pendingStop == nil {
+			sr := mapFinishReason(*choice.FinishReason)
+			pendingStop = &sr
 		}
 	}
 
@@ -565,9 +573,16 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 		}
 	}
 
-	// Fallback close if no finish_reason received
+	// Fallback close once the stream ends. By now the trailing usage chunk
+	// (if any) has updated inputTokens/outputTokens. Use the deferred stop
+	// reason from the finish_reason chunk when we captured one.
 	if !hasSentStop {
-		finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, "end_turn", inputTokens, outputTokens, cachedTokens, stoppedBlocks)
+		reason := "end_turn"
+		if pendingStop != nil {
+			reason = *pendingStop
+		}
+		hasSentStop = true
+		finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, reason, inputTokens, outputTokens, cachedTokens, stoppedBlocks)
 	}
 }
 
