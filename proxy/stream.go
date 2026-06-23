@@ -46,11 +46,11 @@ type StreamFunctionCall struct {
 // original Anthropic request; it is emitted in the message_start event so
 // that clients (e.g. Claude Code) can display per-request usage immediately
 // rather than waiting for the final message_delta.
-func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel string, isChatGPT bool, estimatedInputTokens int) {
+func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel string, isChatGPT bool, estimatedInputTokens int) (int, int) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
-		return
+		return 0, 0
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -107,6 +107,11 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 		codexWebSearchResultDone map[string]bool // tracks whether web_search_tool_result was emitted for item_id
 		stoppedBlocks            = map[int]bool{} // blocks already stopped (avoid double-stop)
 	)
+
+	// pendingStop holds the OpenAI-branch stop reason once a finish_reason
+	// chunk is seen. Finalization is deferred until the stream ends so the
+	// trailing usage-only chunk can update output_tokens first.
+	var pendingStop *string
 
 	scanner := bufio.NewScanner(body)
 	// Reasoning models can emit very large argument deltas / annotations
@@ -264,7 +269,7 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 					hasSentStop = true
 					finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, "end_turn", inputTokens, outputTokens, cachedTokens, stoppedBlocks)
 				}
-				return
+				return inputTokens, outputTokens
 
 			case "response.function_call_arguments.done":
 				if debug {
@@ -455,7 +460,7 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 					}
 
 					finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, reason, inputTokens, outputTokens, cachedTokens, stoppedBlocks)
-					return
+					return inputTokens, outputTokens
 				}
 			}
 			continue
@@ -544,12 +549,15 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 			}
 		}
 
-		// Finish
-		if choice.FinishReason != nil && !hasSentStop {
-			hasSentStop = true
-			stopReason := mapFinishReason(*choice.FinishReason)
-			finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, stopReason, inputTokens, outputTokens, cachedTokens, stoppedBlocks)
-			return
+		// Finish — defer finalization until the trailing usage-only chunk
+		// (choices:[] + usage) is read. OpenAI streaming with
+		// stream_options.include_usage sends completion_tokens in a
+		// separate chunk AFTER the finish_reason chunk, so finalizing here
+		// would drop output_tokens (reported as 0). Record the stop reason
+		// and keep scanning; the loop-end fallback does the finalize.
+		if choice.FinishReason != nil && pendingStop == nil {
+			sr := mapFinishReason(*choice.FinishReason)
+			pendingStop = &sr
 		}
 	}
 
@@ -565,10 +573,18 @@ func HandleStream(w http.ResponseWriter, body io.ReadCloser, originalModel strin
 		}
 	}
 
-	// Fallback close if no finish_reason received
+	// Fallback close once the stream ends. By now the trailing usage chunk
+	// (if any) has updated inputTokens/outputTokens. Use the deferred stop
+	// reason from the finish_reason chunk when we captured one.
 	if !hasSentStop {
-		finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, "end_turn", inputTokens, outputTokens, cachedTokens, stoppedBlocks)
+		reason := "end_turn"
+		if pendingStop != nil {
+			reason = *pendingStop
+		}
+		hasSentStop = true
+		finalizeStream(w, flusher, textBlockClosed, lastAnthropicIdx, reason, inputTokens, outputTokens, cachedTokens, stoppedBlocks)
 	}
+	return inputTokens, outputTokens
 }
 
 // finalizeStream closes all open content blocks and sends the final

@@ -20,6 +20,7 @@ import (
 
 	"github.com/goclawgate/clawgate/auth"
 	"github.com/goclawgate/clawgate/config"
+	"github.com/goclawgate/clawgate/usage"
 )
 
 const maxRequestBytes = 100 << 20 // 100 MB
@@ -32,6 +33,7 @@ var debug = os.Getenv("DEBUG") == "1"
 type Handler struct {
 	Cfg         *config.Config
 	Client      *http.Client
+	Usage       *usage.Recorder // optional; nil disables usage recording
 	mu          sync.RWMutex
 	sessionOnce sync.Once
 	session     string // lazily generated per-process session id
@@ -80,6 +82,7 @@ func NewHandler(cfg *config.Config) *Handler {
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/messages", h.handleMessages)
 	mux.HandleFunc("/v1/messages/count_tokens", h.handleTokenCount)
+	mux.HandleFunc("/usage", h.handleUsage)
 	mux.HandleFunc("/", h.handleRoot)
 }
 
@@ -297,7 +300,12 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	// Streaming
 	if req.Stream {
-		HandleStream(w, resp.Body, originalModel, h.Cfg.IsChatGPT(), estimateAnthropicTokens(body))
+		inTok, outTok := HandleStream(w, resp.Body, originalModel, h.Cfg.IsChatGPT(), estimateAnthropicTokens(body))
+		h.Usage.Record(usage.Record{
+			Model: mappedModel, OrigModel: origDisplay,
+			InputTokens: inTok, OutputTokens: outTok,
+			Stream: true, Status: http.StatusOK,
+		})
 		return
 	}
 
@@ -326,6 +334,11 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		anthResp := TranslateCodexResponse(&codexResp, originalModel)
+		h.Usage.Record(usage.Record{
+			Model: mappedModel, OrigModel: origDisplay,
+			InputTokens: anthResp.Usage.InputTokens, OutputTokens: anthResp.Usage.OutputTokens,
+			Stream: false, Status: http.StatusOK,
+		})
 		json.NewEncoder(w).Encode(anthResp)
 		return
 	}
@@ -337,6 +350,11 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	anthResp := TranslateResponse(&oaiResp, originalModel)
+	h.Usage.Record(usage.Record{
+		Model: mappedModel, OrigModel: origDisplay,
+		InputTokens: anthResp.Usage.InputTokens, OutputTokens: anthResp.Usage.OutputTokens,
+		Stream: false, Status: http.StatusOK,
+	})
 	json.NewEncoder(w).Encode(anthResp)
 }
 
@@ -432,6 +450,78 @@ func estimateAnthropicTokens(body []byte) int {
 		estimated = 1
 	}
 	return estimated
+}
+
+// ── GET /usage ───────────────────────────────────────────────────────
+
+// handleUsage returns aggregated token usage as JSON. Query params:
+//
+//	group = day | month | total   (default: total)
+//	from  = YYYY-MM-DD or unix seconds   (optional, inclusive)
+//	to    = YYYY-MM-DD or unix seconds   (optional, exclusive)
+//	model = mapped model name            (optional filter)
+//
+// Only token counts are exposed — never prompt/response content.
+func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.Usage == nil {
+		writeAnthropicError(w, http.StatusNotFound, "usage stats are disabled (start with --usageDB)")
+		return
+	}
+	q := r.URL.Query()
+	group := q.Get("group")
+	if group == "" {
+		group = "total"
+	}
+	from := parseTimeParam(q.Get("from"))
+	to := parseTimeParam(q.Get("to"))
+
+	rows, err := h.Usage.Query(from, to, group, q.Get("model"))
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var totIn, totOut, totReq int64
+	for _, a := range rows {
+		totIn += a.InputTokens
+		totOut += a.OutputTokens
+		totReq += a.Requests
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"group": group,
+		"from":  q.Get("from"),
+		"to":    q.Get("to"),
+		"model": q.Get("model"),
+		"totals": map[string]int64{
+			"requests":      totReq,
+			"input_tokens":  totIn,
+			"output_tokens": totOut,
+			"total_tokens":  totIn + totOut,
+		},
+		"rows": rows,
+	})
+}
+
+// parseTimeParam accepts a unix-seconds integer or a YYYY-MM-DD date
+// (interpreted in local time). Returns 0 (unbounded) when empty/invalid.
+func parseTimeParam(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, time.Local); err == nil {
+		return t.Unix()
+	}
+	return 0
 }
 
 // ── GET / ────────────────────────────────────────────────────────────

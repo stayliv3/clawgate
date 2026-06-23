@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/goclawgate/clawgate/auth"
 	"github.com/goclawgate/clawgate/config"
 	"github.com/goclawgate/clawgate/proxy"
+	"github.com/goclawgate/clawgate/usage"
 )
 
 func main() {
@@ -74,6 +76,7 @@ func main() {
 		flagHost       = fs.String("host", "", "Bind address (default: 127.0.0.1)")
 		flagPort       = fs.String("port", "", "Server port")
 		flagAccount    = fs.String("account", "", "Account name to use for this run (ChatGPT mode)")
+		flagUsageDB    = fs.String("usageDB", "", "SQLite path for token usage stats (default: ~/.clawgate/usage.db; 'off' to disable)")
 		flagHelp       = fs.Bool("help", false, "Show help and exit")
 	)
 	// Silence the default usage dump — we print our own help.
@@ -151,6 +154,22 @@ func main() {
 	}
 
 	handler := proxy.NewHandler(cfg)
+
+	// Token usage stats (SQLite). Records only counts/timestamps, never
+	// prompt content. Disabled by passing --usageDB=off.
+	usageDBPath := resolveUsageDB(*flagUsageDB)
+	var usageRec *usage.Recorder
+	if usageDBPath != "off" {
+		rec, err := usage.New(usageDBPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  WARNING: token usage stats disabled: %v\n", err)
+		} else {
+			usageRec = rec
+			handler.Usage = rec
+			defer usageRec.Close()
+		}
+	}
+
 	mux := http.NewServeMux()
 	handler.Register(mux)
 
@@ -171,6 +190,9 @@ func main() {
 	}
 	if cfg.ReasoningEffort != "" {
 		fmt.Printf("│  Reasoning:   %-42s│\n", cfg.ReasoningEffort)
+	}
+	if usageRec != nil {
+		fmt.Printf("│  Usage stats: %-42s│\n", "on ("+usageDBPath+")")
 	}
 	fmt.Println("├─────────────────────────────────────────────────────────┤")
 	fmt.Println("│  Connect Claude Code with:                              │")
@@ -432,6 +454,27 @@ func displayHost(host string) string {
 	return host
 }
 
+// resolveUsageDB picks the SQLite path for token usage stats.
+// Precedence: --usageDB flag > USAGE_DB env > default ~/.clawgate/usage.db.
+// The literal "off" disables recording.
+func resolveUsageDB(flagVal string) string {
+	v := strings.TrimSpace(flagVal)
+	if v == "" {
+		v = strings.TrimSpace(os.Getenv("USAGE_DB"))
+	}
+	if v == "off" {
+		return "off"
+	}
+	if v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(".", ".clawgate", "usage.db")
+	}
+	return filepath.Join(home, ".clawgate", "usage.db")
+}
+
 func printHelp() {
 	fmt.Println(`clawgate -- Anthropic <-> OpenAI Proxy
 
@@ -468,6 +511,8 @@ Flags:
   --account      Account to use for this proxy run (ChatGPT mode)
   --host         Bind address (default: 127.0.0.1)
   --port         Server port (default: 8082)
+  --usageDB      SQLite path for token usage stats
+                 (default: ~/.clawgate/usage.db; "off" to disable)
   --help, -h     Show this help
 
 Examples:
@@ -490,7 +535,15 @@ Examples:
 
 Environment variables are honoured as a fallback (useful for CI/containers):
   AUTH_MODE, OPENAI_API_KEY, OPENAI_BASE_URL, BIG_MODEL, MID_MODEL, SMALL_MODEL,
-  FAST_MODE, REASON, HOST, PORT, CLAWGATE_LOG
+  FAST_MODE, REASON, HOST, PORT, CLAWGATE_LOG, USAGE_DB
   (REASONING_EFFORT is also accepted as an alias for REASON.)
-  CLAWGATE_LOG=path mirrors stdout+stderr to that file (append mode).`)
+  CLAWGATE_LOG=path mirrors stdout+stderr to that file (append mode).
+
+Token usage stats:
+  Per-request token counts are recorded to a local SQLite DB (counts only,
+  never prompt content). Query aggregates over HTTP:
+    GET /usage?group=day              # per-day totals
+    GET /usage?group=month            # per-month totals
+    GET /usage?group=total            # grand total
+    GET /usage?group=day&from=2026-06-01&to=2026-07-01&model=deepseek-v4-flash`)
 }
